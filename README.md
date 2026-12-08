@@ -89,6 +89,39 @@ ws.export_workspace('output.itksnap', scramble_filenames=True)
 ws.save_workspace('modified.itksnap')
 ```
 
+## Multi-Stage Services
+
+A service can split processing into stages that run on different machines, declared in its `service.json` (requires itksnap-dss-server 0.4.0 or later):
+
+```json
+"stages": [ {"name": "gpu"}, {"name": "cpu"} ]
+```
+
+Each stage has its own provider loop. The first stage passes its results to the next:
+
+```python
+# On the GPU machine
+t = client.dssp_claim_ticket([f'{service_hash}:gpu'], 'my_provider', 'gpu_1')
+if t is not None:
+    ticket_id = t['ticket'].iloc[0]
+    client.dssp_download_ticket(ticket_id, workdir)
+    # ... run the GPU step, writing seg_raw.nii.gz ...
+    client.dssp_upload_files(ticket_id, [f'{workdir}/seg_raw.nii.gz'])
+    client.dssp_complete_stage(ticket_id)   # back in the queue, now in stage 'cpu'
+
+# On the CPU machine
+t = client.dssp_claim_ticket([f'{service_hash}:cpu'], 'my_provider', 'cpu_1')
+if t is not None:
+    ticket_id = t['ticket'].iloc[0]
+    client.dssp_download_ticket(ticket_id, workdir)                       # user's input
+    client.dssp_download_stage_results(ticket_id, 'gpu', f'{workdir}/gpu')  # GPU output
+    # ... finish processing, then upload the result workspace for the user ...
+    client.dssp_upload_ticket(ticket_id, result_workspace)
+    client.dssp_set_status(ticket_id, 'success')
+```
+
+A worker that can run every stage claims with the plain service hash and reads the `stage` column of the claim to decide what to do. Progress set with `dssp_set_progress` is per stage; the server scales it across stages for the user.
+
 ## Service Provider Workflow
 
 1. **Authenticate** - Login to middleware server
@@ -110,11 +143,18 @@ ws.save_workspace('modified.itksnap')
 
 #### Service & Ticket Management
 - `dssp_list_services()` - List available services
-- `dssp_available_services(services)` - List services with tickets ready to claim, in priority order, without claiming
-- `dssp_claim_ticket(services, provider, provider_code, claim_timeout=None)` - Claim next ticket (temporarily, for `claim_timeout` seconds, if given)
+- `dssp_available_services(services)` - List services (and stages) with tickets ready to claim, in priority order, without claiming
+- `dssp_claim_ticket(services, provider, provider_code, claim_timeout=None)` - Claim next ticket (temporarily, for `claim_timeout` seconds, if given); the result includes the ticket's `stage`
 - `dssp_renew_claim(ticket, provider, provider_code, claim_timeout=None)` - Claim a temporarily claimed (or back-in-queue) ticket for good when a queued job starts; returns False if the ticket is not available to this instance
 - `dssp_wait_for_ticket(..., timeout, interval, claim_timeout=None)` - Wait for ticket with timeout
 - `dssp_download_ticket(ticket, outdir)` - Download input files
+- `dssp_get_params(ticket)` - Get the job parameters set by the user, as a dict (defaults filled in)
+
+#### Multi-stage services
+- `services` entries of the form `'<hash>:<stage>'` limit claims and availability checks to one stage; a plain hash matches every stage
+- `dssp_complete_stage(ticket)` - Finish the current stage and queue the ticket for the next one
+- `dssp_list_stage_results(ticket, stage)` - List the results of an earlier stage
+- `dssp_download_stage_results(ticket, stage, outdir)` - Download the results of an earlier stage
 
 #### Progress & Logging
 - `dssp_set_progress(ticket, progress, chunk_start=0.0, chunk_end=1.0)` - Update progress
@@ -123,6 +163,7 @@ ws.save_workspace('modified.itksnap')
 
 #### Results & Status
 - `dssp_upload_ticket(ticket, workspace_file, wsfile_suffix='')` - Upload result workspace
+- `dssp_upload_files(ticket, filenames)` - Upload files as they are (e.g., intermediate results of a stage)
 - `dssp_set_status(ticket, status)` - Mark as 'success' or 'failed'
 
 ### WorkspaceWrapper - Workspace Manipulation

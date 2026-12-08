@@ -21,6 +21,14 @@ Provider Workflow:
     6. Upload results back to the middleware server
     7. Mark ticket as success or failed
 
+Multi-stage services:
+    A service may split processing into stages handled by different providers (e.g., a
+    GPU stage followed by a CPU stage), declared in the 'stages' list of its service.json.
+    Each ticket is in one stage at a time. Providers select stages with entries of the
+    form '<service_hash>:<stage>' in the services list (a plain hash matches every
+    stage), finish a stage with dssp_complete_stage(), and read the results of earlier
+    stages with dssp_download_stage_results().
+
 For more information, visit: https://alfabis-server.readthedocs.io/en/latest/
 """
 
@@ -88,6 +96,15 @@ class DSSClient:
 
     def csv_(self, r, names):
         return pd.read_csv(StringIO(r.text), header=None, names=names)
+
+    def csv_with_stage_(self, r, names):
+        # The server adds the stage column when asked with with_stage=1. It is empty for
+        # single-stage services, and missing altogether on servers older than 0.4.0;
+        # either way, report None rather than NaN.
+        df = pd.read_csv(StringIO(r.text), header=None, names=names + ['stage'],
+                         dtype={'stage': object})
+        df['stage'] = df['stage'].where(df['stage'].notna(), None)
+        return df
 
     def login(self, token=None):
         """
@@ -182,7 +199,9 @@ class DSSClient:
         Args:
             services (List[str]): List of service git hashes (40-character commit hashes).
                 If multiple hashes are provided, returns the highest-priority ticket
-                across all specified services.
+                across all specified services. For a multi-stage service, an entry of the
+                form '<hash>:<stage>' only matches tickets in that stage, while a plain
+                hash matches tickets in any stage.
             provider (str): Provider identifier code (e.g., 'testlab')
             provider_code (str): Unique instance identifier within the provider (e.g., 'instance_1').
                 Used when running multiple parallel provider instances.
@@ -197,6 +216,8 @@ class DSSClient:
                 - ticket (int): Ticket ID
                 - service (str): Service hash the ticket belongs to
                 - status (str): Ticket status (typically 'claimed')
+                - stage (str or None): Stage the ticket is in, i.e., the processing step
+                  to run; None for single-stage services
             Returns None if no tickets are available.
         
         Example:
@@ -215,16 +236,21 @@ class DSSClient:
             >>> # Claim for 60 seconds while submitting a SLURM job; the job itself
             >>> # calls dssp_renew_claim to make the claim permanent when it starts
             >>> ticket = client.dssp_claim_ticket(['hash1'], 'testlab', 'instance_1', claim_timeout=60)
+
+            >>> # On a GPU machine, claim only tickets in the 'gpu' stage of a service
+            >>> ticket = client.dssp_claim_ticket(['hash1:gpu'], 'testlab', 'gpu_1')
         
         Note:
             Corresponds to command-line: itksnap-wt -dssp-services-claim <service_hash_list> <provider> <instance_id>
             claim_timeout requires a DSS server (itksnap-dss-server) with temporary claim support.
+            Stages require itksnap-dss-server 0.4.0 or later.
         """
-        data = {'services': ','.join(services), 'provider':provider, 'code':provider_code}
+        data = {'services': ','.join(services), 'provider':provider, 'code':provider_code,
+                'with_stage': 1}
         if claim_timeout is not None:
             data['timeout'] = int(claim_timeout)
         r = self.post_('api/pro/services/claims', data=data)
-        return self.csv_(r, names=['ticket','service','status']) if r.text != 'None' else None
+        return self.csv_with_stage_(r, names=['ticket','service','status']) if r.text != 'None' else None
 
     def dssp_renew_claim(self, ticket: int, provider: str, provider_code: str,
                          claim_timeout: Optional[int] = None) -> bool:
@@ -240,7 +266,9 @@ class DSSClient:
         It fails if the ticket has already been claimed for good, even by this provider
         instance (so if the same ticket is queued twice, only one job works on it), if
         another provider instance holds a temporary claim on it, or if the ticket is
-        finished. If it fails, the job must not process the ticket.
+        finished. For a multi-stage service, it also fails if another provider completed
+        the stage this instance claimed the ticket for, and the ticket has moved on to
+        the next stage. If it fails, the job must not process the ticket.
 
         Args:
             ticket (int): Ticket ID
@@ -285,15 +313,18 @@ class DSSClient:
 
         Args:
             services (List[str]): List of service git hashes (40-character commit hashes)
-                to check. You must be a provider for each of them.
+                to check. You must be a provider for each of them. As in dssp_claim_ticket,
+                an entry of the form '<hash>:<stage>' only checks that stage.
 
         Returns:
-            pandas.DataFrame or None: One row per service that has tickets ready to claim,
+            pandas.DataFrame or None: One row per service (and stage) that has tickets ready to claim,
                 in the order in which dssp_claim_ticket would serve them (the first row is
                 the service a claim over the same list would pick from), with columns:
                 - service (str): Service hash
                 - service_name (str): Service name
                 - ready_tickets (int): Number of tickets ready to be claimed
+                - stage (str or None): Stage the tickets are in; None for single-stage
+                  services
             Returns None if none of the services have tickets waiting.
 
         Example:
@@ -307,8 +338,9 @@ class DSSClient:
         Note:
             Requires a DSS server (itksnap-dss-server) version 0.2.0 or later.
         """
-        r = self.post_('api/pro/services/available', data={'services': ','.join(services)})
-        return self.csv_(r, names=['service','service_name','ready_tickets']) if r.text.strip() else None
+        r = self.post_('api/pro/services/available',
+                       data={'services': ','.join(services), 'with_stage': 1})
+        return self.csv_with_stage_(r, names=['service','service_name','ready_tickets']) if r.text.strip() else None
 
     def dssp_wait_for_ticket(self, services: List[str], provider: str, provider_code: str, timeout:int=300, interval:int=15,
                              claim_timeout: Optional[int] = None):
@@ -319,7 +351,8 @@ class DSSClient:
         or the timeout is reached. Displays a progress bar showing elapsed time.
         
         Args:
-            services (List[str]): List of service git hashes
+            services (List[str]): List of service git hashes, optionally limited to one
+                stage each with '<hash>:<stage>' (see dssp_claim_ticket)
             provider (str): Provider identifier code
             provider_code (str): Unique instance identifier
             timeout (int, optional): Maximum time to wait in seconds. Defaults to 300 (5 minutes).
@@ -416,14 +449,95 @@ class DSSClient:
             - Use itksnap-wt workspace commands to extract layers by tag name
             - Corresponds to command-line: itksnap-wt -dssp-tickets-download <id> <dir>
         """
-        df_files = self.dssp_list_ticket_files(ticket)
+        self.download_files_(f'api/pro/tickets/{ticket}/files/input', outdir)
+
+    def download_files_(self, loc, outdir):
+        # Download every file listed at loc (headerless CSV of index, filename) into outdir
+        r = self.get_(loc)
+        df_files = self.csv_(r, names=['index','filename'])
         os.makedirs(outdir, exist_ok=True)
         with tqdm(total=df_files.shape[0]) as pbar:
             for i, row in df_files.iterrows():
-                r = self.get_(f'api/pro/tickets/{ticket}/files/input/{row["index"]}')
+                r = self.get_(f'{loc}/{row["index"]}')
                 with open(os.path.join(outdir, row["filename"]), 'wb') as f:
                     f.write(r.content)
                     pbar.update()
+        return [os.path.join(outdir, fn) for fn in df_files['filename']]
+
+    def dssp_list_stage_results(self, ticket: int, stage: str):
+        """
+        List the results uploaded in an earlier stage of a multi-stage ticket.
+
+        When a provider finishes a stage with dssp_complete_stage(), the files it uploaded
+        are kept for the providers of later stages. The ticket must be claimed by you, in
+        a stage that comes after the given one.
+
+        Args:
+            ticket (int): Ticket ID
+            stage (str): Name of the earlier stage
+
+        Returns:
+            pandas.DataFrame: DataFrame with columns:
+                - index (int): File index for downloading
+                - filename (str): File name as uploaded
+
+        Example:
+            >>> client.dssp_list_stage_results(1, 'gpu')
+               index         filename
+            0      0  seg_raw.nii.gz
+
+        Note:
+            Requires itksnap-dss-server 0.4.0 or later.
+        """
+        r = self.get_(f'api/pro/tickets/{ticket}/files/stages/{stage}')
+        return self.csv_(r, names=['index','filename'])
+
+    def dssp_download_stage_results(self, ticket: int, stage: str, outdir: str):
+        """
+        Download the results uploaded in an earlier stage of a multi-stage ticket.
+
+        Args:
+            ticket (int): Ticket ID, claimed by you in a stage after the given one
+            stage (str): Name of the earlier stage
+            outdir (str): Directory where files will be saved. Created if it doesn't exist.
+
+        Returns:
+            List[str]: Paths of the downloaded files
+
+        Example:
+            >>> # In the 'cpu' stage, fetch what the 'gpu' stage produced
+            >>> files = client.dssp_download_stage_results(1, 'gpu', '/tmp/ticket_1/gpu')
+
+        Note:
+            Requires itksnap-dss-server 0.4.0 or later.
+        """
+        return self.download_files_(f'api/pro/tickets/{ticket}/files/stages/{stage}', outdir)
+
+    def dssp_get_params(self, ticket: int) -> dict:
+        """
+        Get the job parameters that the user set for a claimed ticket.
+
+        A service declares its parameters (options such as which atlas to use) in the
+        'parameters' list of its service.json. The user sets them before submitting the
+        ticket, and the server fills in the defaults of any that were not set.
+
+        Args:
+            ticket (int): Ticket ID, claimed by you
+
+        Returns:
+            dict: Parameter values by name, e.g. {'corr_mode': 'shape', 'flip': False}.
+                Empty if the service declares no parameters. A parameter that is not
+                required and has no default is missing if the user did not set it.
+
+        Example:
+            >>> params = client.dssp_get_params(ticket_id)
+            >>> if params.get('flip'):
+            ...     flip_image()
+
+        Note:
+            Requires itksnap-dss-server 0.4.0 or later.
+        """
+        return self.get_(f'api/pro/tickets/{ticket}/params').json()
 
     def dssp_set_progress(self, ticket:int, progress:float, chunk_start:float=0.0, chunk_end:float=1.0):
         """
@@ -528,6 +642,39 @@ class DSSClient:
             calling dssp_set_status(ticket, 'failed')
         """
         self.post_(f'api/pro/tickets/{ticket}/status', data={'status': status})
+
+    def dssp_complete_stage(self, ticket: int):
+        """
+        Finish the current stage of a multi-stage ticket and pass it on to the next stage.
+
+        Upload the stage's results first (dssp_upload_files or dssp_upload_ticket). The
+        server keeps them for the providers of later stages (see
+        dssp_download_stage_results), puts the ticket in the next stage and returns it to
+        the queue, where a provider polling for that stage can claim it. After this call
+        you no longer have access to the ticket, so post any log messages before it.
+
+        In the last stage (or for a single-stage service) use dssp_set_status() with
+        'success' or 'failed' instead; this method then raises an error.
+
+        Args:
+            ticket (int): Ticket ID
+
+        Returns:
+            str: The new status of the ticket ('ready')
+
+        Raises:
+            httpx.HTTPStatusError: If the ticket is in its last stage or is not claimed by you
+
+        Example:
+            >>> client.dssp_upload_files(ticket_id, ['/tmp/work/seg_raw.nii.gz'])
+            >>> client.dssp_log(ticket_id, 'info', 'GPU segmentation finished')
+            >>> client.dssp_complete_stage(ticket_id)
+
+        Note:
+            Requires itksnap-dss-server 0.4.0 or later.
+        """
+        r = self.post_(f'api/pro/tickets/{ticket}/status', data={'status': 'ready'})
+        return r.text.strip()
 
     def dssp_attach(self, ticket: int, desc: str, filename: str, mime_type: str = ''):
         """
@@ -639,38 +786,46 @@ class DSSClient:
             
             print(f"Exported workspace to {ws_filepath}")
             
-            # Collect all files in the directory to upload
+            # Upload all files in the directory
             # NOTE: C++ uses Directory::Load() to enumerate files
-            fn_to_upload = []
-            for filename in os.listdir(tempdir):
-                filepath = os.path.join(tempdir, filename)
-                if os.path.isfile(filepath):
-                    fn_to_upload.append(filepath)
-            
-            # Upload each file to the server
-            # NOTE: C++ uses RESTClient::UploadFile with URL format "api/tickets/%d/files/result"
-            # and form fields: myfile (file), filename (string), submit (string)
-            with tqdm(total=len(fn_to_upload), desc="Uploading files") as pbar:
-                for fn in fn_to_upload:
-                    fn_name = os.path.basename(fn)
-                    
-                    # Prepare multipart form data matching C++ curl_formadd structure
-                    data = {
-                        'filename': fn_name,
-                        'submit': 'send'
-                    }
-                    
-                    with open(fn, 'rb') as f:
-                        files = {
-                            'myfile': (fn_name, f, 'application/octet-stream')
-                        }
-                        
-                        # Make the upload request
-                        # NOTE: Using 'api/pro' prefix for provider API instead of 'api'
-                        r = self.post_(f'api/pro/tickets/{ticket}/files/results', 
-                                      files=files, data=data)
-                    
-                    # Report upload statistics
-                    file_size_mb = os.path.getsize(fn) / 1.0e6
-                    pbar.set_postfix_str(f"{fn_name} ({file_size_mb:.1f} MB)")
-                    pbar.update(1)
+            fn_to_upload = [os.path.join(tempdir, fn) for fn in os.listdir(tempdir)
+                            if os.path.isfile(os.path.join(tempdir, fn))]
+            self.dssp_upload_files(ticket, fn_to_upload)
+
+    def dssp_upload_files(self, ticket: int, filenames: List[str]):
+        """
+        Upload files to the results area of a claimed ticket.
+
+        Unlike dssp_upload_ticket, the files are uploaded as they are, under their own
+        names. Use this to pass intermediate results (e.g., a raw segmentation) from one
+        stage of a multi-stage service to the next. Results uploaded in the last stage
+        are what the user receives, which is normally a workspace uploaded with
+        dssp_upload_ticket.
+
+        Args:
+            ticket (int): Ticket ID
+            filenames (List[str]): Paths of the files to upload. Files with the same name
+                replace each other, so the names should be distinct.
+
+        Raises:
+            httpx.HTTPStatusError: If any file upload fails
+
+        Example:
+            >>> client.dssp_upload_files(ticket_id, ['/tmp/work/seg_raw.nii.gz',
+            ...                                      '/tmp/work/probabilities.nii.gz'])
+        """
+        # NOTE: C++ uses RESTClient::UploadFile with URL format "api/tickets/%d/files/result"
+        # and form fields: myfile (file), filename (string), submit (string)
+        with tqdm(total=len(filenames), desc="Uploading files") as pbar:
+            for fn in filenames:
+                fn_name = os.path.basename(fn)
+                data = {'filename': fn_name, 'submit': 'send'}
+                with open(fn, 'rb') as f:
+                    files = {'myfile': (fn_name, f, 'application/octet-stream')}
+                    self.post_(f'api/pro/tickets/{ticket}/files/results',
+                               files=files, data=data)
+
+                # Report upload statistics
+                file_size_mb = os.path.getsize(fn) / 1.0e6
+                pbar.set_postfix_str(f"{fn_name} ({file_size_mb:.1f} MB)")
+                pbar.update(1)
